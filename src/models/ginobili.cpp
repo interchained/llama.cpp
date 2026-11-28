@@ -70,6 +70,73 @@ std::unique_ptr<llm_graph_context> llama_model_ginobili::build_arch_graph(const 
     return std::make_unique<graph>(params);
 }
 
+// The trainer's expert combination, built from lower-level ops instead of
+// the shared build_moe_ffn: the shared helper renormalizes the selected
+// weights over the top-k set when asked to, the ginobili graft must sum
+// the raw softmax probabilities exactly as trained. Kept local to this
+// arch so no stock MoE model changes behavior.
+ggml_tensor * llama_model_ginobili::graph::build_experts(ggml_tensor * cur, int il) {
+    const auto & layer = model.layers[il];
+
+    const int64_t n_embd   = cur->ne[0];
+    const int64_t n_tokens = cur->ne[1];
+    const int64_t n_used   = hparams.n_expert_used(il);
+
+    // router logits and softmax probabilities over the resident experts
+    ggml_tensor * logits = build_lora_mm(layer.ffn_gate_inp, cur); // [n_expert, n_tokens]
+    cb(logits, "ffn_moe_logits", il);
+
+    ggml_tensor * probs = ggml_soft_max(ctx0, logits); // [n_expert, n_tokens]
+    cb(probs, "ffn_moe_probs", il);
+
+    // select the top-k experts per token
+    ggml_tensor * selected = ggml_argsort_top_k(ctx0, probs, n_used); // [n_used, n_tokens]
+    cb(selected, "ffn_moe_topk", il);
+
+    // the raw softmax weights of the selected experts
+    probs = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens);
+    ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected); // [1, n_used, n_tokens]
+    cb(weights, "ffn_moe_weights", il);
+
+    const float w_scale = hparams.expert_weights_scale;
+    if (w_scale != 0.0f && w_scale != 1.0f) {
+        weights = ggml_scale(ctx0, weights, w_scale);
+        cb(weights, "ffn_moe_weights_scaled", il);
+    }
+
+    ggml_build_forward_expand(gf, weights);
+
+    ggml_tensor * inp = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+
+    ggml_tensor * up = build_lora_mm_id(layer.ffn_up_exps, inp, selected); // [n_ff_exp, n_used, n_tokens]
+    cb(up, "ffn_moe_up", il);
+
+    ggml_tensor * gate = build_lora_mm_id(layer.ffn_gate_exps, inp, selected); // [n_ff_exp, n_used, n_tokens]
+    cb(gate, "ffn_moe_gate", il);
+
+    ggml_tensor * act = ggml_swiglu_split(ctx0, gate, up);
+    cb(act, "ffn_moe_swiglu", il);
+
+    ggml_tensor * experts = build_lora_mm_id(layer.ffn_down_exps, act, selected); // [n_embd, n_used, n_tokens]
+    cb(experts, "ffn_moe_down", il);
+
+    experts = ggml_mul(ctx0, experts, weights);
+    cb(experts, "ffn_moe_weighted", il);
+
+    ggml_build_forward_expand(gf, experts);
+
+    // aggregate the selected experts
+    ggml_tensor * moe_out = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], 0);
+    ggml_build_forward_expand(gf, moe_out);
+    for (int64_t i = 1; i < n_used; ++i) {
+        ggml_tensor * slice = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
+        ggml_build_forward_expand(gf, slice);
+        moe_out = ggml_add(ctx0, moe_out, slice);
+    }
+
+    return moe_out;
+}
+
 llama_model_ginobili::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
 
@@ -141,17 +208,7 @@ llama_model_ginobili::graph::graph(const llm_graph_params & params) : llm_graph_
                 LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(ffn_dense, "ffn_dense_out", il);
 
-        ggml_tensor * ffn_moe = build_moe_ffn(cur,
-                model.layers[il].ffn_gate_inp,
-                model.layers[il].ffn_up_exps,
-                model.layers[il].ffn_gate_exps,
-                model.layers[il].ffn_down_exps,
-                nullptr,
-                n_expert, n_expert_used,
-                LLM_FFN_SILU, true,
-                hparams.expert_weights_scale,
-                LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX,
-                il);
+        ggml_tensor * ffn_moe = build_experts(cur, il);
         cb(ffn_moe, "ffn_moe_out", il);
 
         cur = ggml_add(ctx0, ffn_dense, ffn_moe);

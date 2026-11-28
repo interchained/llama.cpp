@@ -532,6 +532,8 @@ struct common_params {
 
     struct common_params_model model;
 
+    std::string experts_pack         = ""; // ginobili expert pack GGUF to attach to the base model as a sidecar
+
     std::set<std::string> model_alias;     // model aliases                                                 // NOLINT
     std::set<std::string> model_tags;      // model tags (informational, not used for routing)              // NOLINT
     std::string hf_token             = ""; // HF token (aka bearer token)                                   // NOLINT
