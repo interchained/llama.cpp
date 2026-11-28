@@ -2364,15 +2364,73 @@ void llama_model_base::load_experts_pack(const std::string & path) {
     std::vector<pack_tensor> tensors;
     tensors.reserve(4 * n_layer_pack);
 
-    ggml_init_params ctx_params = {
+    // the graph builders see a grafted model from here on; the expert hparams
+    // are set before buffer type selection because the GGML_OP_MUL_MAT_ID
+    // support probe in select_weight_buft reads n_expert_used_max()
+    hparams.n_expert = n_present;
+    for (uint32_t il = 0; il < (uint32_t) hparams.n_layer_all; ++il) {
+        hparams.n_expert_used_arr[il] = n_used;
+        hparams.n_ff_exp_arr[il]      = n_ff_exp;
+    }
+
+    // scratch context for the buffer type selection probes
+    ggml_init_params probe_params = {
         /*.mem_size   =*/ ggml_tensor_overhead() * (4 * n_layer_pack + 8),
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
-    ggml_context_ptr ctx(ggml_init(ctx_params));
-    if (ctx == nullptr) {
+    ggml_context_ptr ctx_probe(ggml_init(probe_params));
+    if (ctx_probe == nullptr) {
         throw std::runtime_error(format("%s: failed to create a context for the experts pack tensors", __func__));
     }
+
+    // one context per selected buffer type, like the main loader's ctx_map:
+    // each layer's pack tensors follow the same device placement as the base
+    // model's tensors of that layer (offload layers and tensor splits)
+    std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctx_map;
+
+    auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+        auto it = ctx_map.find(buft);
+        if (it != ctx_map.end()) {
+            return it->second.get();
+        }
+        ggml_init_params ctx_params = {
+            /*.mem_size   =*/ ggml_tensor_overhead() * (4 * n_layer_pack + 8),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx(ggml_init(ctx_params));
+        if (ctx == nullptr) {
+            throw std::runtime_error(format("%s: failed to create a context for the experts pack tensors", __func__));
+        }
+        return ctx_map.emplace(buft, std::move(ctx)).first->second.get();
+    };
+
+    // select a buffer type for a pack tensor the same way the main loader
+    // does: tensor buffer type overrides first, then the first buffer type
+    // in the layer's list that supports the tensor's op
+    auto buft_for_tensor = [&](ggml_tensor * probe, ggml_op op, const buft_list_t * buft_list) -> ggml_backend_buffer_type_t {
+        ggml_backend_buffer_type_t buft = nullptr;
+
+        if (params.tensor_buft_overrides != nullptr) {
+            for (const auto * ov = params.tensor_buft_overrides; ov->pattern != nullptr; ++ov) {
+                std::regex pattern(ov->pattern);
+                if (std::regex_search(ggml_get_name(probe), pattern)) {
+                    buft = ov->buft == ggml_backend_cpu_buffer_type()
+                        ? select_weight_buft(hparams, probe, op, &pimpl->cpu_buft_list)
+                        : ov->buft;
+                    break;
+                }
+            }
+        }
+        if (buft == nullptr) {
+            buft = select_weight_buft(hparams, probe, op, buft_list);
+        }
+        if (buft == nullptr) {
+            throw std::runtime_error(format("%s: failed to find a compatible buffer type for experts pack tensor '%s'", __func__, ggml_get_name(probe)));
+        }
+        return buft;
+    };
 
     // validate every pack tensor against the base geometry before creating anything
     for (uint32_t il = 0; il < n_layer_pack; ++il) {
@@ -2406,33 +2464,48 @@ void llama_model_base::load_experts_pack(const std::string & path) {
         const ggml_tensor * up_exps   = check("ffn_up_exps",   { n_embd,   n_ff_exp, n_present });
         const ggml_tensor * down_exps = check("ffn_down_exps", { n_ff_exp, n_embd,   n_present });
 
-        auto make = [&](const ggml_tensor * src, ggml_tensor * & dst) {
-            dst = ggml_dup_tensor(ctx.get(), src);
+        auto make = [&](const ggml_tensor * src, ggml_op op, ggml_tensor * & dst) {
+            ggml_tensor * probe = ggml_dup_tensor(ctx_probe.get(), src);
+            ggml_set_name(probe, src->name);
+            const ggml_backend_buffer_type_t buft = buft_for_tensor(probe, op, pimpl->dev_layer[il].buft_list);
+            dst = ggml_dup_tensor(ctx_for_buft(buft), src);
             ggml_set_name(dst, src->name);
             tensors.push_back({ dst, gguf_find_tensor(ctx_pack.get(), src->name) });
         };
-        make(gate_inp,  layer.ffn_gate_inp);
-        make(gate_exps, layer.ffn_gate_exps);
-        make(up_exps,   layer.ffn_up_exps);
-        make(down_exps, layer.ffn_down_exps);
+        make(gate_inp,  GGML_OP_MUL_MAT,    layer.ffn_gate_inp);
+        make(gate_exps, GGML_OP_MUL_MAT_ID, layer.ffn_gate_exps);
+        make(up_exps,   GGML_OP_MUL_MAT_ID, layer.ffn_up_exps);
+        make(down_exps, GGML_OP_MUL_MAT_ID, layer.ffn_down_exps);
     }
 
-    ggml_backend_buffer_ptr buf;
-    if (params.no_alloc) {
-        // dummy buffer, same as the main loader's no_alloc handling: the
-        // fit pass only needs the tensor sizes, which it recomputes
-        buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), /*size =*/ 0));
-        if (buf == nullptr) {
-            throw std::runtime_error(format("%s: failed to allocate memory for the experts pack tensors", __func__));
+    // allocate one buffer per buffer type, like the main loader
+    for (auto & [buft, ctx] : ctx_map) {
+        ggml_backend_buffer_ptr buf;
+        if (params.no_alloc) {
+            // dummy buffer, same as the main loader's no_alloc handling: the
+            // fit pass only needs the tensor sizes, which it recomputes
+            buf.reset(ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0));
+            if (buf == nullptr) {
+                throw std::runtime_error(format("%s: failed to allocate memory for the experts pack tensors", __func__));
+            }
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+                t->buffer = buf.get();
+            }
+        } else {
+            buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+            if (buf == nullptr) {
+                throw std::runtime_error(format("%s: failed to allocate memory for the experts pack tensors", __func__));
+            }
         }
-        for (const auto & pt : tensors) {
-            pt.dst->buffer = buf.get();
-        }
-    } else {
-        buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
-        if (buf == nullptr) {
-            throw std::runtime_error(format("%s: failed to allocate memory for the experts pack tensors", __func__));
-        }
+
+        ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        LLAMA_LOG_INFO("%s: %12s experts pack buffer size = %8.2f MiB\n",
+                __func__, ggml_backend_buffer_name(buf.get()), ggml_backend_buffer_get_size(buf.get()) / 1024.0 / 1024.0);
+
+        std::vector<ggml_backend_buffer_ptr> bufs;
+        bufs.emplace_back(std::move(buf));
+        pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
     }
 
     if (!params.no_alloc) {
@@ -2446,19 +2519,6 @@ void llama_model_base::load_experts_pack(const std::string & path) {
             file.read_raw(staging.data(), nbytes);
             ggml_backend_tensor_set(pt.dst, staging.data(), 0, nbytes);
         }
-    }
-
-    std::vector<ggml_backend_buffer_ptr> bufs;
-    if (buf != nullptr) {
-        bufs.emplace_back(std::move(buf));
-    }
-    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
-
-    // from here on the graph builders see a grafted model
-    hparams.n_expert = n_present;
-    for (uint32_t il = 0; il < (uint32_t) hparams.n_layer_all; ++il) {
-        hparams.n_expert_used_arr[il] = n_used;
-        hparams.n_ff_exp_arr[il]      = n_ff_exp;
     }
 
     LLAMA_LOG_INFO("%s: attached experts pack '%s': %u of %u experts resident, top-k %u, expert feed-forward length %u\n",
