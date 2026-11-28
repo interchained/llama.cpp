@@ -635,6 +635,11 @@ struct llama_model_ginobili : public llama_model_base {
 
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
+
+        // the expert bank on its own: selected experts are weighted by
+        // their raw softmax router probabilities, with no renormalization
+        // over the top-k set (the sukuna-ginobili trainer math)
+        ggml_tensor * build_experts(ggml_tensor * cur, int il);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

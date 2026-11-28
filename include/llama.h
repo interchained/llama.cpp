@@ -365,6 +365,10 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+
+        // path to a ginobili expert pack GGUF to attach as a sidecar after
+        // the base model loads (NULL: no pack, the base runs unmodified)
+        const char * experts_pack;
     };
 
     struct llama_sampler_seq_config {

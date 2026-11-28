@@ -2958,6 +2958,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--experts-pack"}, "FNAME",
+        "path to a ginobili expert pack GGUF, attached as a sidecar to a stock llama base model (the base runs unmodified without one)",
+        [](common_params & params, const std::string & value) {
+            params.experts_pack = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_COMMON}));
+    add_opt(common_arg(
         {"--op-offload"},
         {"--no-op-offload"},
         string_format("whether to offload host tensor operations to device (default: %s)", params.no_op_offload ? "false" : "true"),

@@ -2258,6 +2258,213 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     return true;
 }
 
+void llama_model_base::load_experts_pack(const std::string & path) {
+    if (arch == LLM_ARCH_GINOBILI) {
+        throw std::runtime_error(format("%s: the model already carries its experts in-file, no sidecar pack needed", __func__));
+    }
+    if (arch != LLM_ARCH_LLAMA) {
+        throw std::runtime_error(format("%s: an experts pack can only be attached to a llama base model (this model is %s)",
+                __func__, llm_arch_name(arch)));
+    }
+    if (layers.empty() || layers[0].ffn_gate_inp != nullptr) {
+        throw std::runtime_error(format("%s: experts are already attached to this model", __func__));
+    }
+
+    ggml_context * ctx_meta_raw = nullptr;
+    gguf_context_ptr ctx_pack(gguf_init_from_file(path.c_str(), { true, &ctx_meta_raw }));
+    if (ctx_pack == nullptr) {
+        throw std::runtime_error(format("%s: failed to open experts pack '%s'", __func__, path.c_str()));
+    }
+    ggml_context_ptr ctx_meta(ctx_meta_raw);
+
+    auto get_key_id = [&](const char * key) {
+        const int64_t id = gguf_find_key(ctx_pack.get(), key);
+        if (id < 0) {
+            throw std::runtime_error(format("%s: experts pack '%s' is missing the required key '%s'", __func__, path.c_str(), key));
+        }
+        return id;
+    };
+    auto get_u32 = [&](const char * key) {
+        return gguf_get_val_u32(ctx_pack.get(), get_key_id(key));
+    };
+
+    const int64_t arch_id = gguf_find_key(ctx_pack.get(), "general.architecture");
+    if (arch_id < 0 || std::string(gguf_get_val_str(ctx_pack.get(), arch_id)) != "ginobili") {
+        throw std::runtime_error(format("%s: '%s' is not a ginobili experts pack (general.architecture is not 'ginobili')",
+                __func__, path.c_str()));
+    }
+
+    const uint32_t fmt_version = get_u32("ginobili.pack.format_version");
+    if (fmt_version != 1) {
+        throw std::runtime_error(format("%s: unsupported ginobili pack format version %u (expected 1)", __func__, fmt_version));
+    }
+
+    const uint32_t n_layer_pack = get_u32("llama.block_count");
+    const uint32_t n_embd_pack  = get_u32("llama.embedding_length");
+    const uint32_t n_expert_all = get_u32("ginobili.expert_count");
+    const uint32_t n_ff_exp     = get_u32("ginobili.expert_feed_forward_length");
+    uint32_t       n_used       = get_u32("ginobili.expert_used_count");
+
+    if (n_layer_pack != (uint32_t) hparams.n_layer()) {
+        throw std::runtime_error(format("%s: experts pack was built for %u layers but the base model has %d layers",
+                __func__, n_layer_pack, hparams.n_layer()));
+    }
+    if (n_embd_pack != hparams.n_embd) {
+        throw std::runtime_error(format("%s: experts pack was built for embedding length %u but the base model has %u",
+                __func__, n_embd_pack, hparams.n_embd));
+    }
+    if (n_expert_all == 0 || n_ff_exp == 0) {
+        throw std::runtime_error(format("%s: experts pack declares expert_count %u and expert_feed_forward_length %u, both must be non-zero",
+                __func__, n_expert_all, n_ff_exp));
+    }
+
+    // which of the pack's experts are physically present (subset packs omit the rest)
+    uint32_t n_present = n_expert_all;
+    const int64_t indices_id = gguf_find_key(ctx_pack.get(), "ginobili.pack.expert_indices");
+    if (indices_id >= 0) {
+        const size_t n_idx = gguf_get_arr_n(ctx_pack.get(), indices_id);
+        const uint32_t * idx = (const uint32_t *) gguf_get_arr_data(ctx_pack.get(), indices_id);
+        std::vector<bool> seen(n_expert_all, false);
+        for (size_t i = 0; i < n_idx; ++i) {
+            if (idx[i] >= n_expert_all || seen[idx[i]]) {
+                throw std::runtime_error(format("%s: experts pack has an invalid ginobili.pack.expert_indices entry (%u)",
+                        __func__, idx[i]));
+            }
+            seen[idx[i]] = true;
+        }
+        n_present = (uint32_t) n_idx;
+        if (n_present == 0) {
+            throw std::runtime_error(format("%s: experts pack contains no experts", __func__));
+        }
+    }
+
+    // the CLI knobs for the in-file ginobili arch apply to the sidecar too
+    if (params.kv_overrides != nullptr) {
+        for (const llama_model_kv_override * ov = params.kv_overrides; ov->key[0] != '\0'; ++ov) {
+            if (std::string(ov->key) == "ginobili.expert_used_count") {
+                n_used = (uint32_t) ov->val_i64;
+            }
+            if (std::string(ov->key) == "ginobili.full_court" && ov->val_bool) {
+                n_used = n_present;
+            }
+        }
+    }
+    if (n_used == 0 || n_used > n_present) {
+        // top-k is capped by the number of resident experts (pack format rule)
+        LLAMA_LOG_INFO("%s: capping experts used per token from %u to %u (resident experts)\n", __func__, n_used, n_present);
+        n_used = n_present;
+    }
+
+    const int64_t n_embd = hparams.n_embd;
+
+    struct pack_tensor {
+        ggml_tensor * dst;   // tensor created in the model
+        int64_t       id;    // tensor index in the pack file
+    };
+    std::vector<pack_tensor> tensors;
+    tensors.reserve(4 * n_layer_pack);
+
+    ggml_init_params ctx_params = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * (4 * n_layer_pack + 8),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx(ggml_init(ctx_params));
+    if (ctx == nullptr) {
+        throw std::runtime_error(format("%s: failed to create a context for the experts pack tensors", __func__));
+    }
+
+    // validate every pack tensor against the base geometry before creating anything
+    for (uint32_t il = 0; il < n_layer_pack; ++il) {
+        auto & layer = layers[il];
+
+        auto check = [&](const char * suffix, const std::initializer_list<int64_t> & ne) {
+            const std::string name = format("blk.%u.%s.weight", il, suffix);
+            const ggml_tensor * src = ggml_get_tensor(ctx_meta.get(), name.c_str());
+            if (src == nullptr) {
+                throw std::runtime_error(format("%s: experts pack is missing tensor '%s'", __func__, name.c_str()));
+            }
+            bool shape_ok = ggml_n_dims(src) == (int) ne.size();
+            for (size_t i = 0; shape_ok && i < ne.size(); ++i) {
+                shape_ok = src->ne[i] == *(ne.begin() + i);
+            }
+            if (!shape_ok) {
+                throw std::runtime_error(format(
+                        "%s: experts pack tensor '%s' has shape [%lld, %lld, %lld] but the base model requires [%lld, %lld, %lld] "
+                        "(the pack layout does not match the runtime: expert slices must be stacked nn.Linear weights, not pre-transposed)",
+                        __func__, name.c_str(),
+                        (long long) src->ne[0], (long long) src->ne[1], (long long) src->ne[2],
+                        (long long) (ne.size() > 0 ? ne.begin()[0] : 0),
+                        (long long) (ne.size() > 1 ? ne.begin()[1] : 0),
+                        (long long) (ne.size() > 2 ? ne.begin()[2] : 0)));
+            }
+            return src;
+        };
+
+        const ggml_tensor * gate_inp  = check("ffn_gate_inp",  { n_embd,   n_present });
+        const ggml_tensor * gate_exps = check("ffn_gate_exps", { n_embd,   n_ff_exp, n_present });
+        const ggml_tensor * up_exps   = check("ffn_up_exps",   { n_embd,   n_ff_exp, n_present });
+        const ggml_tensor * down_exps = check("ffn_down_exps", { n_ff_exp, n_embd,   n_present });
+
+        auto make = [&](const ggml_tensor * src, ggml_tensor * & dst) {
+            dst = ggml_dup_tensor(ctx.get(), src);
+            ggml_set_name(dst, src->name);
+            tensors.push_back({ dst, gguf_find_tensor(ctx_pack.get(), src->name) });
+        };
+        make(gate_inp,  layer.ffn_gate_inp);
+        make(gate_exps, layer.ffn_gate_exps);
+        make(up_exps,   layer.ffn_up_exps);
+        make(down_exps, layer.ffn_down_exps);
+    }
+
+    ggml_backend_buffer_ptr buf;
+    if (params.no_alloc) {
+        // dummy buffer, same as the main loader's no_alloc handling: the
+        // fit pass only needs the tensor sizes, which it recomputes
+        buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), /*size =*/ 0));
+        if (buf == nullptr) {
+            throw std::runtime_error(format("%s: failed to allocate memory for the experts pack tensors", __func__));
+        }
+        for (const auto & pt : tensors) {
+            pt.dst->buffer = buf.get();
+        }
+    } else {
+        buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
+        if (buf == nullptr) {
+            throw std::runtime_error(format("%s: failed to allocate memory for the experts pack tensors", __func__));
+        }
+    }
+
+    if (!params.no_alloc) {
+        llama_file file(path.c_str(), "rb");
+        const size_t data_offset = gguf_get_data_offset(ctx_pack.get());
+        std::vector<uint8_t> staging;
+        for (const auto & pt : tensors) {
+            const size_t nbytes = ggml_nbytes(pt.dst);
+            staging.resize(nbytes);
+            file.seek(data_offset + gguf_get_tensor_offset(ctx_pack.get(), pt.id), SEEK_SET);
+            file.read_raw(staging.data(), nbytes);
+            ggml_backend_tensor_set(pt.dst, staging.data(), 0, nbytes);
+        }
+    }
+
+    std::vector<ggml_backend_buffer_ptr> bufs;
+    if (buf != nullptr) {
+        bufs.emplace_back(std::move(buf));
+    }
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
+
+    // from here on the graph builders see a grafted model
+    hparams.n_expert = n_present;
+    for (uint32_t il = 0; il < (uint32_t) hparams.n_layer_all; ++il) {
+        hparams.n_expert_used_arr[il] = n_used;
+        hparams.n_ff_exp_arr[il]      = n_ff_exp;
+    }
+
+    LLAMA_LOG_INFO("%s: attached experts pack '%s': %u of %u experts resident, top-k %u, expert feed-forward length %u\n",
+            __func__, path.c_str(), n_present, n_expert_all, n_used, n_ff_exp);
+}
+
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
 void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
     uint32_t hadamard_version = 0;

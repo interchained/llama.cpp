@@ -1136,6 +1136,11 @@ struct llama_model_base : public llama_model {
     // helper: read the prism.hadamard metadata and record which weights are folded
     void load_hparams_hadamard(llama_model_loader & ml);
 
+    // attach a ginobili expert pack GGUF as a sidecar to a loaded llama
+    // base model: validates the pack against the base and fills the
+    // layers' expert tensors from the pack file. throws on any mismatch.
+    void load_experts_pack(const std::string & path);
+
     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
     void load_tensors_hadamard();
 

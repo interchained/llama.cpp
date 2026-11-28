@@ -92,6 +92,11 @@ void llama_model_llama::load_arch_tensors(llama_model_loader &) {
 }
 
 std::unique_ptr<llm_graph_context> llama_model_llama::build_arch_graph(const llm_graph_params & params) const {
+    if (hparams.n_expert > 0) {
+        // experts attached from a sidecar pack: run the ginobili hybrid
+        // graph (dense base path plus the expert bank) over this base
+        return std::make_unique<llama_model_ginobili::graph>(params);
+    }
     return std::make_unique<graph<false>>(params);
 }
 
